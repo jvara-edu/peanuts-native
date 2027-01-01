@@ -828,6 +828,11 @@ final class SidePanel extends FrameLayout {
             int lo = dev.peanuts.touch.ControllerSettings.SIZE_LO;
             k.slider(0, "resize", "Size", "All buttons at once.", dev.peanuts.touch.ControllerSettings.SIZE_HI - lo, t.sizePct() - lo, i -> i + lo + "%", i -> t.sizePct(i + lo));
             k.open(0, "edit", "Edit layout", "Move, resize and hide each button over the game.", "", t::startEditLayout);
+            k.toggle(0, "motion", "FPS touch mode", "Hides both sticks: drag left half to move, right half to look.", t.fpsTouch(), on -> { t.fpsTouch(on); restyle(ID_TOUCH); });
+            if (t.fpsTouch()) {
+                k.slider(0, "motion", "Look sensitivity", "How fast dragging turns the camera (1–10).", TouchLook.SENS_MAX - TouchLook.SENS_MIN, t.fpsLookSens() - TouchLook.SENS_MIN, i -> String.valueOf(TouchLook.SENS_MIN + i), i -> t.fpsLookSens(TouchLook.SENS_MIN + i));
+                k.toggle(0, "controller", "Invert Y (FPS look)", "Drag up to look down.", t.fpsInvertY(), t::fpsInvertY);
+            }
         }
         k.toggle(0, "log", "Log over the game", "The newest lines of the game's log, for a bug report.", TouchControls.showLog(act), on -> TouchControls.showLog(act, on));
     }

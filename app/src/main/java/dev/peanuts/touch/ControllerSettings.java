@@ -24,6 +24,10 @@ public final class ControllerSettings {
     public static final int[] GRID_SIZES = {8, 12, 16, 24, 32};
     /** Swipe sensitivity ("swipe", 0.25 to 3): how far a swipe of the right stick in Swipe mode tilts it (StickFloat.swipe) */
     public static final float SWIPE = 1f;
+    /** FPS touch mode ("fps_touch", default off; "fps_look_sens" 1..10 default 5; "fps_invert_y" default off): hides both sticks, left half = relative drag move, right half = delta look */
+    public static final boolean FPS_TOUCH = false;
+    public static final int FPS_LOOK_SENS = 5;
+    public static final boolean FPS_INVERT_Y = false;
     /** Invert right stick ("invert_y" up / down, "invert_x" left / right): the direction turned over for the game, in every stick mode */
     public static final boolean INVERT = false;
     /** The two as the host takes them (input_map.h, NXIN_INVERT_RX / NXIN_INVERT_RY) */
@@ -36,7 +40,7 @@ public final class ControllerSettings {
      *  touch, Size, Opacity, Fit to screen, Vibrate, Vibration and its strength (PressFeel), Touch beside the buttons, Left stick, Right stick, its inverted
      *  directions, Swipe sensitivity and Skin */
     public static final String[] PER_GAME = {"mode", "button", "hide_after", "scale", "opacity", "fit", "haptics", PressFeel.FEEL, PressFeel.OWN, PressFeel.STRENGTH,
-            "beside", "stick_l", "stick_r", "invert_y", "invert_x", "swipe", "skin"};
+            "beside", "stick_l", "stick_r", "invert_y", "invert_x", "swipe", "fps_touch", "fps_look_sens", "fps_invert_y", "skin"};
 
     /** A setting's pref for one game ("<key>@<title ID>"), or for every game without a title ID */
     public static String gameKey(String key, String titleId) { return titleId == null ? key : key + "@" + titleId; }

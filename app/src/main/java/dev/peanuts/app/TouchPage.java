@@ -174,6 +174,9 @@ public final class TouchPage extends Activity {
         feel.addView(toggle("controller", "Invert right stick up / down", "Up looks down in games", "invert_y", ControllerSettings.INVERT).view);
         feel.addView(toggle("controller", "Invert right stick left / right", "Left looks right in games", "invert_x", ControllerSettings.INVERT).view);
         feel.addView(slider("motion", "Swipe sensitivity", "swipe", ControllerSettings.SWIPE, 25, 300));
+        feel.addView(toggle("motion", "FPS touch mode", "Hides both sticks: drag left half to move, right half to look; buttons stay customizable", "fps_touch", ControllerSettings.FPS_TOUCH).view);
+        feel.addView(intSlider("motion", "Look sensitivity", "fps_look_sens", ControllerSettings.FPS_LOOK_SENS, TouchLook.SENS_MIN, TouchLook.SENS_MAX));
+        feel.addView(toggle("controller", "Invert Y (FPS look)", "Drag up to look down in FPS touch mode", "fps_invert_y", ControllerSettings.FPS_INVERT_Y).view);
 
         if (titleId != null) {   // a game's page: its own settings go, every game's stay
             LinearLayout reset = card(content, "This game");
@@ -363,6 +366,38 @@ public final class TouchPage extends Activity {
                 value.run();
                 if (!user) return;
                 prefs().edit().putFloat(k(key), (lo + v * SLIDER_STEP) / 100f).commit();
+                preview.reload();
+            }
+            @Override public void onStartTrackingTouch(SeekBar b) {}
+            @Override public void onStopTrackingTouch(SeekBar b) {}
+        });
+        box.addView(s.view);
+        int p = PUi.dp(this, 8);
+        sb.setPadding(sb.getPaddingLeft() + p, sb.getPaddingTop(), sb.getPaddingRight() + p, sb.getPaddingBottom() + p);
+        box.addView(sb);
+        return box;
+    }
+
+    /** A row with an integer slider under it, lo to hi in steps of 1, kept in the int pref key at once */
+    private View intSlider(String icon, String title, String key, int dflt, int lo, int hi) {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        PUi.Setting s = row(icon, title, null, null);
+        s.view.setClickable(false);
+        s.view.setFocusable(false);
+        SeekBar sb = new SeekBar(this);
+        sb.setMax(hi - lo);
+        int cur = Math.max(lo, Math.min(hi, prefs().getInt(r(key), dflt)));
+        sb.setProgress(cur - lo);
+        sb.setContentDescription(title);
+        Runnable value = () -> s.value((lo + sb.getProgress()) + " / " + hi);
+        value.run();
+        sliders.add(() -> sb.setProgress(Math.max(0, Math.min(hi - lo, prefs().getInt(r(key), dflt) - lo))));
+        sb.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(SeekBar b, int v, boolean user) {
+                value.run();
+                if (!user) return;
+                prefs().edit().putInt(k(key), lo + v).commit();
                 preview.reload();
             }
             @Override public void onStartTrackingTouch(SeekBar b) {}

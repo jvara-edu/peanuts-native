@@ -210,6 +210,9 @@ final class TouchControls extends View implements dev.peanuts.companion.ArrangeS
         hideAfter = p.getInt(own(p, "hide_after"), ControllerSettings.HIDE_AFTER);
         beside = p.getBoolean(own(p, "beside"), ControllerSettings.BESIDE);
         swipeSens = p.getFloat(own(p, "swipe"), ControllerSettings.SWIPE);
+        fpsTouch = p.getBoolean(own(p, "fps_touch"), ControllerSettings.FPS_TOUCH);
+        fpsLookSens = Math.max(TouchLook.SENS_MIN, Math.min(TouchLook.SENS_MAX, p.getInt(own(p, "fps_look_sens"), ControllerSettings.FPS_LOOK_SENS)));
+        fpsInvertY = p.getBoolean(own(p, "fps_invert_y"), ControllerSettings.FPS_INVERT_Y);
         roomy = p.getBoolean("large_size", true);
         invert = ControllerSettings.invert(p.getBoolean(own(p, "invert_x"), ControllerSettings.INVERT), p.getBoolean(own(p, "invert_y"), ControllerSettings.INVERT));
         painter.skin = Skins.load(getContext(), p.getString(own(p, "skin"), ""));   // "": the default look; a skin that cannot be read draws as none
@@ -239,14 +242,14 @@ final class TouchControls extends View implements dev.peanuts.companion.ArrangeS
         if (host) { int m = mode(getContext(), titleId); if (m != mode) setMode(m); }   // Show changed on a page
         float[] before = shiftValues(w2l());
         float scaleBefore = scale;
-        boolean fitBefore = fit;
+        boolean fitBefore = fit, fpsBefore = fpsTouch;
         readPrefs();
         boolean layoutChanged = prof != null && (!java.util.Objects.equals(prefs().getString("layout", null), layoutRead)
                 || gameKey != null && !java.util.Objects.equals(prefs().getString(gameKey, null), gameRead)   // the page may have reset this game's own
                 || gameKey != null && !choiceNow().equals(choiceRead));   // or switched the layout it draws
         if (layoutChanged) prof = null;   // as reload(): the layout read again
         boolean sticksChanged = !sticksNow().equals(sticksRead);   // Left / Right stick on the page (every game's on a default screen, or the game's own)
-        if (layoutChanged || sticksChanged || scale != scaleBefore || fit != fitBefore || !java.util.Arrays.equals(before, shiftValues(w2l()))) layout(getWidth(), getHeight());
+        if (layoutChanged || sticksChanged || scale != scaleBefore || fit != fitBefore || fpsTouch != fpsBefore || !java.util.Arrays.equals(before, shiftValues(w2l()))) layout(getWidth(), getHeight());
         if (input) Native.touchInvert(invert);
         scheduleHide();   // Hide after no touch may have changed on the page
         invalidate();
@@ -327,6 +330,20 @@ final class TouchControls extends View implements dev.peanuts.companion.ArrangeS
     private final int[] smode = new int[2];   // each stick's mode on this screen (StickFloat.FIXED ...), from its layout
     private String sticksRead = "";   // Settings' Left stick / Right stick as the last layout used them (a screen without a layout)
     private float swipeSens = ControllerSettings.SWIPE;
+    // FPS touch mode (default OFF): when ON, hides both sticks; left half = relative drag move (left stick), right half = delta look (right stick)
+    private static final int LOOK_PTR_ID = 34;       // after Android's (0..31) and stick taps (32..33), before TIMED_ID (40)
+    private static final int MOVE_PTR_ID = 35;
+    private static final float MOVE_PARK_X = -5f;    // parked virtual sticks if the layout hides either stick
+    private static final float LOOK_PARK_X = -6f;
+    private boolean fpsTouch = ControllerSettings.FPS_TOUCH;
+    private int fpsLookSens = ControllerSettings.FPS_LOOK_SENS;
+    private boolean fpsInvertY = ControllerSettings.FPS_INVERT_Y;
+    private final TouchLook fps = new TouchLook();
+    private float lStickHostX, lStickHostY, lStickHostR;
+    private float rStickHostX, rStickHostY, rStickHostR;
+    private long lookLastMs;
+    private boolean lookTicking;
+    private final Runnable lookTick = this::stepFpsLook;
     private int invert;   // Invert right stick, the host's bits: it turns the stick over for the game, the drawn one follows the thumb
     // Swipe: where its finger was at its last event, the stick's radius, and what brings the stick back to its centre once the finger rests
     private final float[] swX = new float[2], swY = new float[2], floatR = new float[2];
@@ -361,7 +378,7 @@ final class TouchControls extends View implements dev.peanuts.companion.ArrangeS
         if (input) Native.touchControlsEnable(active() && !editing);   // off: every touch in the picture is the game's touchscreen
         scheduleHide();
         Arrays.fill(pressed, 0); Arrays.fill(prev, 0); Arrays.fill(sticks, 0);
-        if (!active() || editing && !trying) Arrays.fill(floatId, -1);   // disabled: the host let go of every pointer (it keeps them while it stays enabled)
+        if (!active() || editing && !trying) { Arrays.fill(floatId, -1); cancelFps(false); }   // disabled: the host let go of every pointer (it keeps them while it stays enabled)
         invalidate();
     }
 
@@ -410,7 +427,7 @@ final class TouchControls extends View implements dev.peanuts.companion.ArrangeS
         timedDown = want;
     }
 
-    @Override protected void onDetachedFromWindow() { stopTimed(); super.onDetachedFromWindow(); }
+    @Override protected void onDetachedFromWindow() { stopTimed(); cancelFps(true); super.onDetachedFromWindow(); }
 
     /** Home or Capture under a touch (the nearest within 1.2 radii), or a timed button it is on and on no other control more; -1 for none */
     private int ownHit(float x, float y) {
@@ -534,13 +551,36 @@ final class TouchControls extends View implements dev.peanuts.companion.ArrangeS
         Arrays.fill(held, false); ownPtr.clear();
         tr = 10 * u; tx = w / 2f; ty = m + tr;   // small and faint (onDraw); its touch area is larger (onToggle)
         // The host's units: centres normalized to the view, radii in units of its height; a stick's grab ring is its own (input_map.c)
-        while (nHost + Long.bitCount(timedBits) > MAX) timedBits &= ~Long.highestOneBit(timedBits);   // a file can ask for more than the editor lets a screen have
-        float[] f = new float[(nHost + Long.bitCount(timedBits)) * 6];
+        cancelFps(false);
+        boolean hasLStick = false, hasRStick = false;
+        for (int i = 0; i < nHost; i++) if (kind[i] == STICK) { if (stick[i] == 1) hasRStick = true; else hasLStick = true; }
+        int extraL = (fpsTouch && !hasLStick && nHost < MAX) ? 1 : 0;
+        int extraR = (fpsTouch && !hasRStick && nHost + extraL < MAX) ? 1 : 0;
+        while (nHost + extraL + extraR + Long.bitCount(timedBits) > MAX) timedBits &= ~Long.highestOneBit(timedBits);   // a file can ask for more than the editor lets a screen have
+        float[] f = new float[(nHost + extraL + extraR + Long.bitCount(timedBits)) * 6];
+        lStickHostR = 0f; rStickHostR = 0f;
         for (int i = 0; i < nHost; i++) {
             f[6 * i] = kind[i]; f[6 * i + 1] = buttons[i]; f[6 * i + 2] = stick[i];
-            f[6 * i + 3] = cx[i] / w - (kind[i] == STICK && smode[stick[i]] != StickFloat.FIXED ? PARK : 0); f[6 * i + 4] = cy[i] / h; f[6 * i + 5] = r[i] / h;
+            f[6 * i + 3] = cx[i] / w - (kind[i] == STICK && smode[stick[i]] != StickFloat.FIXED ? PARK : 0) - (kind[i] == STICK && fpsTouch && smode[stick[i]] == StickFloat.FIXED ? PARK : 0); f[6 * i + 4] = cy[i] / h; f[6 * i + 5] = r[i] / h;
+            if (kind[i] == STICK) {
+                if (stick[i] == 1) { rStickHostX = f[6 * i + 3]; rStickHostY = f[6 * i + 4]; rStickHostR = f[6 * i + 5]; }
+                else { lStickHostX = f[6 * i + 3]; lStickHostY = f[6 * i + 4]; lStickHostR = f[6 * i + 5]; }
+            }
         }
-        for (int k = 0, i = nHost; k < ControlsDoc.PRESS.length; k++) {   // the timed buttons' Switch buttons, parked
+        int nextIdx = nHost;
+        if (extraL == 1) {
+            f[6 * nextIdx] = STICK; f[6 * nextIdx + 1] = 0; f[6 * nextIdx + 2] = 0;
+            f[6 * nextIdx + 3] = MOVE_PARK_X; f[6 * nextIdx + 4] = 0.5f; f[6 * nextIdx + 5] = 0.10f;
+            lStickHostX = MOVE_PARK_X; lStickHostY = 0.5f; lStickHostR = 0.10f;
+            nextIdx++;
+        }
+        if (extraR == 1) {
+            f[6 * nextIdx] = STICK; f[6 * nextIdx + 1] = 0; f[6 * nextIdx + 2] = 1;
+            f[6 * nextIdx + 3] = LOOK_PARK_X; f[6 * nextIdx + 4] = 0.5f; f[6 * nextIdx + 5] = 0.10f;
+            rStickHostX = LOOK_PARK_X; rStickHostY = 0.5f; rStickHostR = 0.10f;
+            nextIdx++;
+        }
+        for (int k = 0, i = nextIdx; k < ControlsDoc.PRESS.length; k++) {   // the timed buttons' Switch buttons, parked
             if ((timedBits >> k & 1) == 0) continue;
             f[6 * i] = BUTTON; f[6 * i + 1] = 1 << k; f[6 * i + 3] = TIMED_X - 2 * k; f[6 * i + 4] = 0.5f; f[6 * i + 5] = 0.05f;
             i++;
@@ -1375,6 +1415,76 @@ final class TouchControls extends View implements dev.peanuts.companion.ArrangeS
         if (tried != null) poll();   // Try draws it
     }
 
+    private void sendFpsMove() {
+        int w = getWidth(), h = getHeight();
+        if (lStickHostR <= 0f || w <= 0 || h <= 0) return;
+        if (!fps.moveHostDown && fps.movePointerId >= 0) {
+            fps.moveHostDown = true;
+            give(MotionEvent.ACTION_POINTER_DOWN, MOVE_PTR_ID, lStickHostX, lStickHostY, 0);
+        }
+        if (fps.moveHostDown) {
+            if (fps.movePointerId >= 0) {
+                float nx = lStickHostX + fps.lx * 0.8f * lStickHostR * ((float) h / w);
+                float ny = lStickHostY - fps.ly * 0.8f * lStickHostR;
+                give(MotionEvent.ACTION_MOVE, MOVE_PTR_ID, nx, ny, 0);
+            } else {
+                fps.moveHostDown = false;
+                give(MotionEvent.ACTION_POINTER_UP, MOVE_PTR_ID, lStickHostX, lStickHostY, 0);
+            }
+        }
+    }
+
+    private void startFpsLook() {
+        if (lookTicking) return;
+        lookTicking = true;
+        lookLastMs = android.os.SystemClock.uptimeMillis();
+        postOnAnimation(lookTick);
+    }
+
+    private void cancelFps(boolean releaseHost) {
+        removeCallbacks(lookTick);
+        lookTicking = false;
+        boolean moveWasDown = fps.moveHostDown, lookWasDown = fps.lookHostDown;
+        fps.cancel();
+        if (releaseHost) {
+            if (moveWasDown && lStickHostR > 0f) give(MotionEvent.ACTION_POINTER_UP, MOVE_PTR_ID, lStickHostX, lStickHostY, 0);
+            if (lookWasDown && rStickHostR > 0f) give(MotionEvent.ACTION_POINTER_UP, LOOK_PTR_ID, rStickHostX, rStickHostY, 0);
+            if (moveWasDown || lookWasDown) poll();
+        }
+    }
+
+    private void stepFpsLook() {
+        if (!lookTicking) return;
+        long now = android.os.SystemClock.uptimeMillis();
+        float dt = Math.max(1f, (float) (now - lookLastMs));
+        lookLastMs = now;
+        int w = getWidth(), h = getHeight();
+        if (!fpsTouch || !active() || rStickHostR <= 0f || w <= 0 || h <= 0) {
+            cancelFps(true);
+            return;
+        }
+        boolean keep = fps.stepLook(dt, h * TouchLook.FULL_PX_FRAC, fpsLookSens, fpsInvertY);
+        if (!fps.lookHostDown && (fps.rx != 0f || fps.ry != 0f)) {
+            fps.lookHostDown = true;
+            give(MotionEvent.ACTION_POINTER_DOWN, LOOK_PTR_ID, rStickHostX, rStickHostY, 0);
+        }
+        if (fps.lookHostDown) {
+            if (fps.rx != 0f || fps.ry != 0f) {
+                float nx = rStickHostX + fps.rx * 0.8f * rStickHostR * ((float) h / w);
+                float ny = rStickHostY - fps.ry * 0.8f * rStickHostR;
+                give(MotionEvent.ACTION_MOVE, LOOK_PTR_ID, nx, ny, 0);
+            } else if (!keep) {
+                fps.lookHostDown = false;
+                give(MotionEvent.ACTION_POINTER_UP, LOOK_PTR_ID, rStickHostX, rStickHostY, 0);
+            } else {
+                give(MotionEvent.ACTION_MOVE, LOOK_PTR_ID, rStickHostX, rStickHostY, 0);
+            }
+        }
+        poll();
+        if (keep) postOnAnimation(lookTick);
+        else lookTicking = false;
+    }
+
     // a waiting touch that turned out a tap (send): pressed now and let go as long after as the finger was down, as Fixed would have sent it (a press and a release in
     // one go is lost on games that look at the touchscreen once a frame). Its own pointer id, 32 + the stick, as Android's ids stop at 31: the finger's id can come down
     // again before the tap lets go. A new tap on the same side lets the last one go first
@@ -1438,7 +1548,18 @@ final class TouchControls extends View implements dev.peanuts.companion.ArrangeS
                     invalidate();
                     break;
                 }
-                int fs = (smode[0] != StickFloat.FIXED || smode[1] != StickFloat.FIXED) && active()   // inactive: the touchscreen's; Hidden and Swipe: a stick takes its half
+                if (fpsTouch && active()) {
+                    boolean onPic = onPicture(e.getX(i), e.getY(i));
+                    if (lStickHostR > 0f && TouchLook.inMoveZone(n, kind, cx, cy, r, e.getX(i), e.getY(i), getWidth(), onPic) && fps.moveDown(id, e.getX(i), e.getY(i))) {
+                        sendFpsMove();
+                        break;
+                    }
+                    if (rStickHostR > 0f && TouchLook.inLookZone(n, kind, cx, cy, r, e.getX(i), e.getY(i), getWidth(), onPic) && fps.lookDown(id, e.getX(i), e.getY(i))) {
+                        startFpsLook();
+                        break;
+                    }
+                }
+                int fs = !fpsTouch && (smode[0] != StickFloat.FIXED || smode[1] != StickFloat.FIXED) && active()   // inactive: the touchscreen's; Hidden and Swipe: a stick takes its half
                         ? StickFloat.pick(n, kind, stick, cx, cy, r, floatId, e.getX(i), e.getY(i), smode, getWidth() / 2f) : -1;
                 if (fs >= 0 && onPicture(e.getX(i), e.getY(i)) && StickFloat.hit(n, kind, cx, cy, r, e.getX(i), e.getY(i)) != fs) fs = -1;   // on the picture: only a stick put there (the host has it parked)
                 if (fs >= 0) {
@@ -1452,7 +1573,12 @@ final class TouchControls extends View implements dev.peanuts.companion.ArrangeS
                 break;
             }
             case MotionEvent.ACTION_MOVE:
-                for (int i = 0; i < e.getPointerCount(); i++) if (e.getPointerId(i) != toggleId && !dropped.contains(e.getPointerId(i)) && !ownPtr.containsKey(e.getPointerId(i))) send(act, e.getPointerId(i), e.getX(i), e.getY(i), e.getEventTime(), e.getTouchMajor(i));
+                for (int i = 0; i < e.getPointerCount(); i++) {
+                    int pid = e.getPointerId(i);
+                    if (fps.isMovePointer(pid)) { fps.moveDrag(pid, e.getX(i), e.getY(i), getHeight() * TouchLook.MOVE_RADIUS_FRAC); sendFpsMove(); continue; }
+                    if (fps.isLookPointer(pid)) { fps.lookDrag(pid, e.getX(i), e.getY(i)); startFpsLook(); continue; }
+                    if (pid != toggleId && !dropped.contains(pid) && !ownPtr.containsKey(pid)) send(act, pid, e.getX(i), e.getY(i), e.getEventTime(), e.getTouchMajor(i));
+                }
                 break;
             case MotionEvent.ACTION_UP:
             case MotionEvent.ACTION_POINTER_UP: {
@@ -1463,6 +1589,8 @@ final class TouchControls extends View implements dev.peanuts.companion.ArrangeS
                     if (!toggleLong && onToggle(e.getX(i), e.getY(i))) toggle();
                     return true;
                 }
+                if (fps.moveUp(id)) { sendFpsMove(); poll(); scheduleHide(); return true; }
+                if (fps.lookUp(id)) { startFpsLook(); scheduleHide(); return true; }
                 if (dropped.remove(id)) { scheduleHide(); return true; }
                 Integer own = ownPtr.remove(id);
                 if (own != null) {
@@ -1484,7 +1612,7 @@ final class TouchControls extends View implements dev.peanuts.companion.ArrangeS
                 dropped.clear(); ownPtr.clear(); Arrays.fill(held, false); stopTimed();
                 toggleId = -1;
                 removeCallbacks(longPress);
-                Arrays.fill(floatId, -1); invalidate();   // a floated stick goes back home, also at zero tilt
+                Arrays.fill(floatId, -1); cancelFps(false); invalidate();   // a floated stick goes back home, also at zero tilt
                 send(act, 0, 0, 0, 0, 0);
                 break;
             default:
@@ -1575,6 +1703,7 @@ final class TouchControls extends View implements dev.peanuts.companion.ArrangeS
             if (kind[i] == STICK) {
                 int s = stick[i];
                 boolean fl = floatId[s] >= 0;   // Floating and Hidden: drawn where the thumb came down from the touch-down on, also while its input waits
+                if (!editing && fpsTouch) continue;   // FPS touch mode hides both joysticks (left half = move, right half = look)
                 if (!editing && smode[s] == StickFloat.SWIPE || (!editing || trying) && smode[s] == StickFloat.HIDDEN && !fl) continue;   // Hidden: only under the thumb; Swipe: never (the editor shows both, Try a swipe's tilt)
                 painter.stick(c, list.get(src[i]).id, fl ? waitX[s] : cx[i], fl ? waitY[s] : cy[i], r[i], sticks[2 * s], sticks[2 * s + 1], rgb);
             }
@@ -1715,6 +1844,12 @@ final class TouchControls extends View implements dev.peanuts.companion.ArrangeS
     void opacityPct(int v) { opacity = v / 100f; invalidate(); save(true, false); }
     int sizePct() { return Math.round(scale * 100); }
     void sizePct(int v) { scale = v / 100f; relayout(); save(false, true); }
+    boolean fpsTouch() { return fpsTouch; }
+    void fpsTouch(boolean on) { fpsTouch = on; prefs().edit().putBoolean(ControllerSettings.gameKey("fps_touch", titleId), on).commit(); relayout(); }
+    int fpsLookSens() { return fpsLookSens; }
+    void fpsLookSens(int v) { fpsLookSens = Math.max(TouchLook.SENS_MIN, Math.min(TouchLook.SENS_MAX, v)); prefs().edit().putInt(ControllerSettings.gameKey("fps_look_sens", titleId), fpsLookSens).commit(); }
+    boolean fpsInvertY() { return fpsInvertY; }
+    void fpsInvertY(boolean on) { fpsInvertY = on; prefs().edit().putBoolean(ControllerSettings.gameKey("fps_invert_y", titleId), on).commit(); }
     static void showLog(Context c, boolean on) { Prefs.open(c, "touch_controls").edit().putBoolean("log", on).commit(); }
 
     /** Whether GameActivity keeps the newest log lines over the picture once the game draws (off by default; the settings dialog's last box) */
