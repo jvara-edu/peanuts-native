@@ -40,6 +40,7 @@ def samples(r):
     archive job of its tag"""
     path, rel = ('/sample/file.pkdswitch', 'file.pkdswitch') if r.name == 'pkd' else ('/sample/file.bin', 'file.bin')   # pkd: a .pkdswitch only (its takes)
     if r.name == 'telltale': path, rel = '/sample/English_shaders_mem.ttarch2', 'English_shaders_mem.ttarch2'
+    if r.name == 'nxsc': path, rel = '/sample/shadercache.nx', 'shadercache.nx'
     job = None if r.job is None else (path, rel, (('sample',) if r.job == sr.ANY_JOB else (r.job, 0, 0)))
     out = []
     for o, b in r.magics:
@@ -48,6 +49,7 @@ def samples(r):
         else: h[8] = 1
         if r.name == 'ue3' and b == bytes.fromhex('c1832a9e'): h[4] = 1   # a package: the tag, then a positive file version (UE3)
         if r.name == 'bnd2_v2': h[0:4] = b'bnd2'   # a version 2 bundle: the tag, then the version
+        if r.name == 'nxsc': h[4:16] = (1).to_bytes(4, 'little') + (16).to_bytes(4, 'little') + (32).to_bytes(4, 'little')
         out.append((f'magic {b!r} at {o}', path, bytes(h), job or (path, rel)))
     if not r.magics: out.append(('its job', path, bytes(sr.HEAD), job))
     if r.name == 'kt': out.append(('a chunked zlib .gz', '/sample/file.gz', b'\0\0\1\0' + bytes(12), (path, rel)))
@@ -131,7 +133,7 @@ class Registry(unittest.TestCase):
             with self.subTest(r.name):
                 if r.name in SAME: self.assertLessEqual({getattr(ss, n) for n in SAME[r.name]}, {b for _, b in r.magics})
                 if r.name in TAGS: self.assertEqual(r.job, getattr(ss, TAGS[r.name]))
-        self.assertEqual(set(SAME) | set(TAGS) | {'arh', 'linkdata', 'bdt', 'bl', 'tiger', 'p3a', 'heaps', 'snowdrop', 'vbf', 'ycd', 'hvp', 'eabig', 'bnd2_v2', 'nmpl', 'rpf6', 'pkd', 'vc2k', 'rfx', 'telltale', 'idcl'}, {r.name for r in sr.READERS},
+        self.assertEqual(set(SAME) | set(TAGS) | {'arh', 'linkdata', 'bdt', 'bl', 'tiger', 'p3a', 'heaps', 'snowdrop', 'vbf', 'ycd', 'hvp', 'eabig', 'bnd2_v2', 'nmpl', 'rpf6', 'pkd', 'vc2k', 'rfx', 'telltale', 'idcl', 'nxsc'}, {r.name for r in sr.READERS},
                          'a new reader: add its claim\'s shader_split constant to SAME / TAGS, or its name to the readers without one')
 
     def test_names_asked_of_shader_split_exist(self):
@@ -140,6 +142,29 @@ class Registry(unittest.TestCase):
             used = {n.attr for n in ast.walk(ast.parse(src)) if isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name) and n.value.id == 'ss'}
             with self.subTest(m.__name__):
                 self.assertEqual(sorted(u for u in used if not hasattr(ss, u)), [])
+
+    def test_nxsc_streams_chunked_zlib_dnbc_across_chunk_boundary(self):
+        import io, struct, zlib
+        import ssr_nxsc
+        code = bytearray(0x100); code[:4] = ss.GFX_MAGIC; struct.pack_into('<I', code, 0x30, 5 << 10); code = bytes(code)
+        ctl = bytearray(0x880)
+        ctl[:4] = ss.CTL_MAGIC
+        struct.pack_into('<I', ctl, 0x20, 0x880)
+        struct.pack_into('<I', ctl, 0x704, len(code))
+        dnbc = struct.pack('<4s7I', b'DNBC', 1, len(code), 0, len(ctl), len(code), 0, len(code) + len(ctl)) + code + bytes(ctl)
+        # Split the single DNBC record across two zlib chunks (even mid-magic!)
+        payload = b'prefix' + dnbc + b'tail'
+        c1, c2 = payload[:8], payload[8:]
+        z1, z2 = zlib.compress(c1), zlib.compress(c2)
+        blob = struct.pack('<2I', 0x1c, 2) + struct.pack('<2I', len(z1), len(c1)) + z1 + struct.pack('<2I', len(z2), len(c2)) + z2
+        out = []
+        ok = ssr_nxsc.stream_chunks(ss, io.BytesIO(blob), '/shadercache.nx', out)
+        self.assertTrue(ok)
+        self.assertEqual(len(out), 1)
+        self.assertEqual(out[0][0], '/shadercache.nx#UE3@6+0')
+        # Invalid / trailing data must return False so scan() hands the file back
+        self.assertFalse(ssr_nxsc.stream_chunks(ss, io.BytesIO(blob + b'\x00'), '/shadercache.nx', []))
+        self.assertFalse(ssr_nxsc.stream_chunks(ss, io.BytesIO(b'\x1c\x00\x00\x00' + bytes(20)), '/shadercache.nx', []))
 
     def test_the_split_dispatches_through_the_registry(self):
         """scan_file_in hands a file to the registry, and a file that only starts like an archive goes on to the whole-file scan (heaps gives it back)"""
